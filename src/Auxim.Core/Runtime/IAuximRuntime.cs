@@ -5,6 +5,14 @@ namespace Auxim.Core.Runtime;
 
 public interface IAuximRuntime
 {
+    /// <summary>Runs a session turn using context-bound execution and structured history.</summary>
+    Task<AuximChatResult> ChatInContextAsync(
+        AuximChatRequest request,
+        AuximRuntimeOptions? options = null,
+        CancellationToken cancellationToken = default) =>
+        Task.FromException<AuximChatResult>(
+            new NotSupportedException("This runtime does not support session-aware context execution."));
+
     AuximApplicationPaths GetApplicationPaths();
 
     string GetConfigJson();

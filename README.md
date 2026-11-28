@@ -37,6 +37,36 @@ controls, not operating-system process isolation.
 
 ### Context-bound execution
 
+`IAuximRuntime.ChatInContextAsync` resolves explicit, current, or new sessions
+using the same rules as `ChatAsync`. Each turn creates a fresh execution
+context. Runners implement the history-aware
+`IAgentRunner.RunInContextAsync(string, IReadOnlyList<AgentMessage>, AuximExecutionContext)`
+overload. Its default implementation fails explicitly. History and nested tool
+call lists are detached read-only input snapshots. Tools, configuration,
+approval, events, and cancellation come from the supplied context.
+
+For session-aware context turns, the Kernel stops admissions, cancels and drains
+accepted operations, and completes resource cleanup before appending the user
+and final assistant messages in the existing session format. Session saving
+stages a file in the destination directory and atomically replaces the target.
+On Unix, staging files are created owner-only and replacement preserves an existing
+session file's mode; new session files are owner-only. On Windows, replacement
+does not guarantee preservation of the target's ACL; the staging file inherits
+its permissions from the destination directory.
+Cancellation is checked immediately before replacement, but cancellation racing
+with that check can lose to a successful replacement. After replacement
+succeeds, later cancellation and terminal event delivery failures preserve the
+committed result. Legacy chat uses the same atomic save and terminal delivery
+rules. With `AppendToSession=false`, successful cleanup and the final cancellation
+check establish completion without saving a turn. Session resolution can still
+create an empty session and update the current-session pointer before a run fails.
+
+The context exposes `SessionId` for correlation. Run boundary events use that
+session ID alongside the context's run and execution IDs. Sessionless execution
+continues to use an empty session ID. Concurrent writes to the same session
+remain the host's responsibility. Atomic replacement prevents partial JSON
+files but does not provide conflict detection or power-loss durability.
+
 `AuximRuntimeService.RunInContextAsync` is an opt-in entry point for trusted
 in-process runners. Implement `IAgentRunner.RunInContextAsync` to receive the
 Kernel-owned `AuximExecutionContext`. Each invocation has a distinct execution

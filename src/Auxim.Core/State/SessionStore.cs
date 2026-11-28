@@ -79,23 +79,100 @@ public sealed class SessionStore
         return JsonSerializer.Deserialize<SessionDocument>(json, JsonOptions());
     }
 
-    public void Save(SessionDocument session)
+    public void Save(SessionDocument session) => Save(session, CancellationToken.None);
+
+    private void Save(SessionDocument session, CancellationToken cancellationToken)
     {
-        session.UpdatedAt = DateTimeOffset.UtcNow;
-        var json = JsonSerializer.Serialize(session, JsonOptions());
-        File.WriteAllText(SessionPath(session.Id), json + Environment.NewLine);
+        var updatedAt = DateTimeOffset.UtcNow;
+        var previousUpdatedAt = session.UpdatedAt;
+        session.UpdatedAt = updatedAt;
+        try
+        {
+            var json = JsonSerializer.Serialize(session, JsonOptions());
+            var path = SessionPath(session.Id);
+            var temporaryPath = Path.Combine(_sessionsDir, $".session-{Guid.NewGuid():N}.tmp");
+            var temporaryCreated = false;
+            try
+            {
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                };
+                if (!OperatingSystem.IsWindows())
+                {
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                }
+                using (var stream = new FileStream(temporaryPath, options))
+                {
+                    temporaryCreated = true;
+                    using var writer = new StreamWriter(stream);
+                    writer.Write(json + Environment.NewLine);
+                }
+                if (!OperatingSystem.IsWindows())
+                {
+                    UnixFileMode? existingMode;
+                    try
+                    {
+                        existingMode = File.GetUnixFileMode(path);
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        existingMode = null;
+                    }
+                    File.SetUnixFileMode(temporaryPath,
+                        existingMode ?? (UnixFileMode.UserRead | UnixFileMode.UserWrite));
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(temporaryPath, path, overwrite: true);
+            }
+            finally
+            {
+                try
+                {
+                    if (temporaryCreated)
+                    {
+                        File.Delete(temporaryPath);
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    Auxim.Core.Logging.AuximLog.Warning($"Session temporary file cleanup failed: {exception.Message}",
+                        Path.GetDirectoryName(_sessionsDir));
+                }
+            }
+        }
+        catch
+        {
+            session.UpdatedAt = previousUpdatedAt;
+            throw;
+        }
     }
 
     public void AppendTurn(SessionDocument session, string userMessage, string assistantMessage)
+        => AppendTurn(session, userMessage, assistantMessage, CancellationToken.None);
+
+    internal void AppendTurn(
+        SessionDocument session, string userMessage, string assistantMessage, CancellationToken cancellationToken)
     {
-        if (session.Messages.Count == 0 && session.Title == "Untitled session")
+        var pending = new SessionDocument
         {
-            session.Title = userMessage.Length <= 60 ? userMessage : userMessage[..60];
+            Id = session.Id,
+            Title = session.Title,
+            CreatedAt = session.CreatedAt,
+            Messages = [.. session.Messages, new AgentMessage("user", userMessage), new AgentMessage("assistant", assistantMessage)],
+        };
+        if (session.Messages.Count == 0 && pending.Title == "Untitled session")
+        {
+            pending.Title = userMessage.Length <= 60 ? userMessage : userMessage[..60];
         }
 
-        session.Messages.Add(new AgentMessage("user", userMessage));
-        session.Messages.Add(new AgentMessage("assistant", assistantMessage));
-        Save(session);
+        Save(pending, cancellationToken);
+        session.Title = pending.Title;
+        session.UpdatedAt = pending.UpdatedAt;
+        session.Messages.Add(pending.Messages[^2]);
+        session.Messages.Add(pending.Messages[^1]);
     }
 
     public void SetCurrent(string id)

@@ -3,6 +3,7 @@ using Auxim.Core.Approval;
 using Auxim.Core.Config;
 using Auxim.Core.Logging;
 using Auxim.Core.Resources;
+using Auxim.Core.State;
 using Auxim.Core.Tools;
 using Auxim.VAFS;
 
@@ -26,6 +27,43 @@ public sealed partial class AuximRuntimeService
         string userInput,
         AuximRuntimeOptions? options = null,
         CancellationToken cancellationToken = default)
+        => await RunContextTurnAsync(userInput, options, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Runs a session turn with detached structured history and fresh context-bound capabilities.
+    /// The context is closed before committing the turn. Terminal delivery cannot undo a successful commit.
+    /// </summary>
+    public async Task<AuximChatResult> ChatInContextAsync(
+        AuximChatRequest request,
+        AuximRuntimeOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Prompt);
+        cancellationToken.ThrowIfCancellationRequested();
+        var sessions = _sessionStoreFactory();
+        var session = ResolveSession(sessions, request);
+        var history = Array.AsReadOnly(session.Messages.Select(message => message with
+        {
+            ToolCalls = message.ToolCalls is null ? null : Array.AsReadOnly(message.ToolCalls.ToArray()),
+        }).ToArray());
+        AuximRunId runId = default;
+        var result = await RunContextTurnAsync(request.Prompt, options, cancellationToken,
+            session.Id, history, (context, turn) =>
+            {
+                runId = context.RunId;
+                if (request.AppendToSession)
+                {
+                    sessions.AppendTurn(session, request.Prompt, turn.FinalResponse, cancellationToken);
+                }
+            }).ConfigureAwait(false);
+        return new AuximChatResult(result.FinalResponse, result.Messages, session.Id, runId);
+    }
+
+    private async Task<AgentResult> RunContextTurnAsync(
+        string userInput, AuximRuntimeOptions? options, CancellationToken cancellationToken,
+        string sessionId = "", IReadOnlyList<AgentMessage>? history = null,
+        Action<AuximExecutionContext, AgentResult>? commit = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(userInput);
         cancellationToken.ThrowIfCancellationRequested();
@@ -50,7 +88,8 @@ public sealed partial class AuximRuntimeService
         var resources = new ExecutionResourceView(configuration.Sandbox, homeDirectory,
             followDirectoryLinksInListings: resourcePermissions is null);
         return await RunWithResourceViewAsync(userInput, configuration, resources, toolBindings, resourcePermissions,
-            homeDirectory, options?.ApprovalHandler ?? NonInteractiveApprovalHandler.Instance, eventSink, cancellationToken)
+            homeDirectory, options?.ApprovalHandler ?? NonInteractiveApprovalHandler.Instance, eventSink, cancellationToken,
+            sessionId: sessionId, history: history, commit: commit)
             .ConfigureAwait(false);
     }
 
@@ -161,14 +200,17 @@ public sealed partial class AuximRuntimeService
         IRuntimeEventSink eventSink,
         CancellationToken cancellationToken,
         VafsResourcePermissionPolicy? parentResourcePolicy = null,
-        AuximExecutionId? parentExecutionId = null)
+        AuximExecutionId? parentExecutionId = null,
+        string sessionId = "",
+        IReadOnlyList<AgentMessage>? history = null,
+        Action<AuximExecutionContext, AgentResult>? commit = null)
     {
         AuximExecutionContext context;
         try
         {
             context = new AuximExecutionContext(
                 _executionOwner, configuration, resources, toolBindings, resourcePermissions, homeDirectory,
-                approvalHandler, eventSink, cancellationToken, parentResourcePolicy, parentExecutionId);
+                approvalHandler, eventSink, cancellationToken, parentResourcePolicy, parentExecutionId, sessionId);
         }
         catch
         {
@@ -187,11 +229,13 @@ public sealed partial class AuximRuntimeService
             {
                 await context.EventSink.PublishAsync(
                     new RuntimeRunStartedEvent(
-                        RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, ""),
+                        RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, sessionId),
                     context.CancellationToken);
                 startPublished = true;
                 context.CancellationToken.ThrowIfCancellationRequested();
-                var runnerTask = _agentRunner.RunInContextAsync(userInput, context);
+                var runnerTask = history is null
+                    ? _agentRunner.RunInContextAsync(userInput, context)
+                    : _agentRunner.RunInContextAsync(userInput, history, context);
                 context.TrackRunnerTask(runnerTask);
                 result = await runnerTask;
             }
@@ -226,10 +270,11 @@ public sealed partial class AuximRuntimeService
                     $"The runner returned with {outstandingOperations} outstanding context operation(s).");
             }
 
+            commit?.Invoke(context, result);
             await context.EventSink.PublishAsync(
                 new RuntimeRunCompletedEvent(
-                    RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, "", result.FinalResponse),
-                cancellationToken);
+                    RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, sessionId, result.FinalResponse),
+                CancellationToken.None);
             return result;
         }
         catch (Exception exception) when (startPublished
@@ -237,7 +282,7 @@ public sealed partial class AuximRuntimeService
         {
             await context.EventSink.PublishAsync(
                 new RuntimeRunFailedEvent(
-                    RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, "", exception.Message)
+                    RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, sessionId, exception.Message)
                 {
                     IsCanceled = exception is OperationCanceledException && cancellationToken.IsCancellationRequested,
                 },
