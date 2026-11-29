@@ -1,4 +1,7 @@
 using System.Text.Json;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using Auxim.Core.Config;
 using Auxim.Core.Runtime;
 
@@ -104,7 +107,9 @@ public sealed class SessionStore
                 {
                     options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
                 }
-                using (var stream = new FileStream(temporaryPath, options))
+                using (var stream = OperatingSystem.IsWindows()
+                    ? CreateWindowsTemporaryFile(temporaryPath)
+                    : new FileStream(temporaryPath, options))
                 {
                     temporaryCreated = true;
                     using var writer = new StreamWriter(stream);
@@ -125,7 +130,21 @@ public sealed class SessionStore
                         existingMode ?? (UnixFileMode.UserRead | UnixFileMode.UserWrite));
                 }
                 cancellationToken.ThrowIfCancellationRequested();
-                File.Move(temporaryPath, path, overwrite: true);
+                if (OperatingSystem.IsWindows())
+                {
+                    if (File.Exists(path))
+                    {
+                        File.Replace(temporaryPath, path, destinationBackupFileName: null, ignoreMetadataErrors: false);
+                    }
+                    else
+                    {
+                        File.Move(temporaryPath, path);
+                    }
+                }
+                else
+                {
+                    File.Move(temporaryPath, path, overwrite: true);
+                }
             }
             finally
             {
@@ -148,6 +167,18 @@ public sealed class SessionStore
             session.UpdatedAt = previousUpdatedAt;
             throw;
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static FileStream CreateWindowsTemporaryFile(string path)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new InvalidOperationException("The current Windows identity has no user SID.");
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow));
+        return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write, FileShare.None,
+            4096, FileOptions.None, security);
     }
 
     public void AppendTurn(SessionDocument session, string userMessage, string assistantMessage)

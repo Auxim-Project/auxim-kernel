@@ -50,9 +50,11 @@ accepted operations, and completes resource cleanup before appending the user
 and final assistant messages in the existing session format. Session saving
 stages a file in the destination directory and atomically replaces the target.
 On Unix, staging files are created owner-only and replacement preserves an existing
-session file's mode; new session files are owner-only. On Windows, replacement
-does not guarantee preservation of the target's ACL; the staging file inherits
-its permissions from the destination directory.
+session file's mode; new session files are owner-only. On Windows, staging files
+are created with a protected DACL granting only the current user full control.
+Existing files are replaced using `File.Replace` without ignoring metadata errors
+to preserve their DACLs. New files retain the staging file's restricted DACL.
+Replacement failures are propagated without falling back to an overwrite move.
 Cancellation is checked immediately before replacement, but cancellation racing
 with that check can lose to a successful replacement. After replacement
 succeeds, later cancellation and terminal event delivery failures preserve the

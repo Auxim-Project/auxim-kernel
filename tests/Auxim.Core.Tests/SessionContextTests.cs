@@ -207,9 +207,10 @@ public sealed class SessionContextTests : IDisposable
         };
         var original = File.ReadAllText(path);
         var runtime = Runtime(new Runner((_, _, _) => Task.FromResult(new AgentResult("answer", []))), store);
-        await Assert.ThrowsAnyAsync<IOException>(() => legacy
+        var exception = await Record.ExceptionAsync(() => legacy
             ? runtime.ChatAsync(new AuximChatRequest("prompt"), options)
             : runtime.ChatInContextAsync(new AuximChatRequest("prompt"), options));
+        Assert.True(exception is IOException or UnauthorizedAccessException, $"Unexpected exception: {exception}");
         Assert.Equal(original, File.ReadAllText(saved));
         Assert.Empty(events.OfType<RuntimeRunCompletedEvent>());
         Assert.Single(events.OfType<RuntimeRunFailedEvent>());
@@ -344,7 +345,8 @@ public sealed class SessionContextTests : IDisposable
         session.Messages.Add(new AgentMessage("user", "pending"));
         session.Id = "blocked";
         Directory.CreateDirectory(Path.Combine(_root.FullName, "sessions", "blocked.json"));
-        Assert.ThrowsAny<IOException>(() => store.Save(session));
+        var exception = Record.Exception(() => store.Save(session));
+        Assert.True(exception is IOException or UnauthorizedAccessException, $"Unexpected exception: {exception}");
         Assert.Equal(original, File.ReadAllText(path));
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
     }

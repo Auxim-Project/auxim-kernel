@@ -21,14 +21,13 @@ public sealed class WindowsSessionSecurityTests : IDisposable
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.AddAccessRule(new FileSystemAccessRule(CurrentUser(), FileSystemRights.FullControl, AccessControlType.Allow));
         new FileInfo(path).SetAccessControl(security);
-        var originalDacl = new FileInfo(path).GetAccessControl(AccessControlSections.Access)
-            .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        var originalDacl = AccessRules(new FileInfo(path).GetAccessControl(AccessControlSections.Access));
 
         store.AppendTurn(session, "prompt", "answer");
 
-        var replacedDacl = new FileInfo(path).GetAccessControl(AccessControlSections.Access)
-            .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
-        Assert.Equal(originalDacl, replacedDacl);
+        var replacedSecurity = new FileInfo(path).GetAccessControl(AccessControlSections.Access);
+        Assert.True(replacedSecurity.AreAccessRulesProtected);
+        Assert.Equal(originalDacl, AccessRules(replacedSecurity));
         Assert.Equal(2, store.TryLoad(session.Id)!.Messages.Count);
     }
 
@@ -41,6 +40,7 @@ public sealed class WindowsSessionSecurityTests : IDisposable
         var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
         var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>();
 
+        Assert.True(security.AreAccessRulesProtected);
         Assert.DoesNotContain(rules, rule => rule.IdentityReference.Equals(everyone)
             && rule.AccessControlType == AccessControlType.Allow
             && (rule.FileSystemRights & FileSystemRights.ReadData) != 0);
@@ -55,7 +55,8 @@ public sealed class WindowsSessionSecurityTests : IDisposable
         var original = File.ReadAllText(path);
         using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            Assert.ThrowsAny<IOException>(() => store.AppendTurn(session, "prompt", "answer"));
+            var exception = Record.Exception(() => store.AppendTurn(session, "prompt", "answer"));
+            Assert.True(exception is IOException or UnauthorizedAccessException, $"Unexpected exception: {exception}");
         }
 
         Assert.Equal(original, File.ReadAllText(path));
@@ -79,8 +80,16 @@ public sealed class WindowsSessionSecurityTests : IDisposable
         return store;
     }
 
-    private static SecurityIdentifier CurrentUser() => WindowsIdentity.GetCurrent().User
-        ?? throw new InvalidOperationException("The current Windows identity has no user SID.");
+    private static string[] AccessRules(FileSecurity security) => security
+        .GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+        .Select(rule => $"{rule.IdentityReference.Value}:{rule.AccessControlType}:{rule.FileSystemRights}")
+        .OrderBy(rule => rule, StringComparer.Ordinal).ToArray();
+
+    private static SecurityIdentifier CurrentUser()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User ?? throw new InvalidOperationException("The current Windows identity has no user SID.");
+    }
 
     private string SessionPath(SessionDocument session) => Path.Combine(_root, "sessions", session.Id + ".json");
 
