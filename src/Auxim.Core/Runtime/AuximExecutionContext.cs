@@ -48,9 +48,11 @@ public sealed class AuximExecutionContext
         IRuntimeEventSink eventSink,
         CancellationToken cancellationToken,
         VafsResourcePermissionPolicy? parentResourcePolicy = null,
-        AuximExecutionId? parentExecutionId = null)
+        AuximExecutionId? parentExecutionId = null,
+        string sessionId = "")
     {
         Owner = owner;
+        SessionId = sessionId;
         _configuration = configuration;
         _resources = resources;
         HomeDirectory = homeDirectory;
@@ -123,6 +125,9 @@ public sealed class AuximExecutionContext
     public AuximExecutionId ExecutionId { get; } = new(Guid.NewGuid());
 
     public AuximRunId RunId { get; } = AuximRunId.New();
+
+    /// <summary>The associated session, or an empty string for sessionless execution.</summary>
+    public string SessionId { get; }
 
     /// <summary>Returns a defensive copy of the configuration captured at entry.</summary>
     public AuximConfig Configuration => _configuration.Snapshot();

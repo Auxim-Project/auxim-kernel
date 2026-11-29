@@ -16,4 +16,10 @@ public interface IAgentRunner
     Task<AgentResult> RunInContextAsync(string userInput, AuximExecutionContext context) =>
         Task.FromException<AgentResult>(
             new NotSupportedException("This runner does not support context-bound execution."));
+
+    /// <summary>Runs a turn with immutable structured history and context-bound execution capabilities.</summary>
+    Task<AgentResult> RunInContextAsync(
+        string userInput, IReadOnlyList<AgentMessage> sessionContext, AuximExecutionContext context) =>
+        Task.FromException<AgentResult>(
+            new NotSupportedException("This runner does not support session-aware context execution."));
 }

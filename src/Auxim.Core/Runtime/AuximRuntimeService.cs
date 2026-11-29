@@ -192,33 +192,46 @@ public sealed partial class AuximRuntimeService : IAuximRuntime
         try
         {
             var result = await _agentRunner.RunAsync(runRequest, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (request.AppendToSession)
             {
-                sessions.AppendTurn(session, request.Prompt, result.FinalResponse);
+                sessions.AppendTurn(session, request.Prompt, result.FinalResponse, cancellationToken);
             }
 
-            await eventSink.PublishAsync(
+            await PublishChatTerminalAsync(eventSink,
                 new RuntimeRunCompletedEvent(
                     RuntimeEventFactory.NewEventId(),
                     RuntimeEventFactory.Now(),
                     runId,
                     session.Id,
                     result.FinalResponse),
-                cancellationToken);
+                runRequest.HomeDirectory);
 
             return new AuximChatResult(result.FinalResponse, result.Messages, session.Id, runId);
         }
         catch (Exception exception)
         {
-            await eventSink.PublishAsync(
+            await PublishChatTerminalAsync(eventSink,
                 new RuntimeRunFailedEvent(
                     RuntimeEventFactory.NewEventId(),
                     RuntimeEventFactory.Now(),
                     runId,
                     session.Id,
                     exception.Message),
-                CancellationToken.None);
+                runRequest.HomeDirectory);
             throw;
+        }
+    }
+
+    private static async Task PublishChatTerminalAsync(IRuntimeEventSink sink, RuntimeEvent value, string homeDirectory)
+    {
+        try
+        {
+            await sink.PublishAsync(value, CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            Auxim.Core.Logging.AuximLog.Warning($"Failed to deliver {value.Kind}: {exception.Message}", homeDirectory);
         }
     }
 
