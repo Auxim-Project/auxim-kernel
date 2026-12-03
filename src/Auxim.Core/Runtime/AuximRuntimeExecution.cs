@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Runtime.ExceptionServices;
 using Auxim.Core.Approval;
 using Auxim.Core.Config;
 using Auxim.Core.Logging;
@@ -14,6 +15,26 @@ public sealed partial class AuximRuntimeService
     private readonly object _executionOwner = new();
 
     /// <summary>
+    /// Runs a trusted in-process host operation in a fresh, sessionless Kernel context.
+    /// The result includes the final outcome after admitted work has drained and cleanup has finished.
+    /// </summary>
+    public async Task<AuximExecutionResult<T>> ExecuteInContextAsync<T>(
+        Func<AuximExecutionContext, Task<T>> operation,
+        AuximRuntimeOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        try
+        {
+            return await RunRootInContextAsync(operation, options, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            return new AuximExecutionResult<T>(null, GetFailureOutcome(exception, cancellationToken), default, exception);
+        }
+    }
+
+    /// <summary>
     /// Runs an opted-in, trusted in-process runner in a Kernel-owned scope without a session.
     /// The scope is closed and outstanding bound operations are canceled and drained before this call returns.
     /// </summary>
@@ -23,11 +44,11 @@ public sealed partial class AuximRuntimeService
     /// <exception cref="InvalidOperationException">
     /// The runner returned normally with outstanding context operations.
     /// </exception>
-    public async Task<AgentResult> RunInContextAsync(
+    public Task<AgentResult> RunInContextAsync(
         string userInput,
         AuximRuntimeOptions? options = null,
         CancellationToken cancellationToken = default)
-        => await RunContextTurnAsync(userInput, options, cancellationToken).ConfigureAwait(false);
+        => RunContextTurnAsync(userInput, options, cancellationToken);
 
     /// <summary>
     /// Runs a session turn with detached structured history and fresh context-bound capabilities.
@@ -41,6 +62,7 @@ public sealed partial class AuximRuntimeService
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Prompt);
         cancellationToken.ThrowIfCancellationRequested();
+        RequireAgentRunner();
         var sessions = _sessionStoreFactory();
         var session = ResolveSession(sessions, request);
         var history = Array.AsReadOnly(session.Messages.Select(message => message with
@@ -67,7 +89,20 @@ public sealed partial class AuximRuntimeService
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(userInput);
         cancellationToken.ThrowIfCancellationRequested();
+        var runner = RequireAgentRunner();
+        var result = await RunRootInContextAsync(
+            context => history is null
+                ? runner.RunInContextAsync(userInput, context)
+                : runner.RunInContextAsync(userInput, history, context),
+            options, cancellationToken, sessionId, commit, static turn => turn.FinalResponse).ConfigureAwait(false);
+        return Unwrap(result);
+    }
 
+    private async Task<AuximExecutionResult<T>> RunRootInContextAsync<T>(
+        Func<AuximExecutionContext, Task<T>> operation, AuximRuntimeOptions? options, CancellationToken cancellationToken,
+        string sessionId = "", Action<AuximExecutionContext, T>? commit = null, Func<T, string>? finalResponse = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         var allowedToolNames = CaptureAllowedToolNames(options);
         var resourcePermissions = CaptureResourcePermissions(options);
         var configuration = _configLoader().Snapshot();
@@ -87,9 +122,9 @@ public sealed partial class AuximRuntimeService
         var eventSink = CreateEventSink(homeDirectory, options?.EventSink);
         var resources = new ExecutionResourceView(configuration.Sandbox, homeDirectory,
             followDirectoryLinksInListings: resourcePermissions is null);
-        return await RunWithResourceViewAsync(userInput, configuration, resources, toolBindings, resourcePermissions,
+        return await RunWithResourceViewAsync(operation, configuration, resources, toolBindings, resourcePermissions,
             homeDirectory, options?.ApprovalHandler ?? NonInteractiveApprovalHandler.Instance, eventSink, cancellationToken,
-            sessionId: sessionId, history: history, commit: commit)
+            sessionId: sessionId, commit: commit, finalResponse: finalResponse)
             .ConfigureAwait(false);
     }
 
@@ -117,7 +152,8 @@ public sealed partial class AuximRuntimeService
             throw new ArgumentException("Child executions inherit the parent's approval handler and event sink.", nameof(options));
         }
 
-        if (!_agentRunner.SupportsConcurrentContextExecutions)
+        var runner = RequireAgentRunner();
+        if (!runner.SupportsConcurrentContextExecutions)
         {
             throw new NotSupportedException("The runner does not support overlapping context executions.");
         }
@@ -136,10 +172,12 @@ public sealed partial class AuximRuntimeService
             parent.CancellationToken.ThrowIfCancellationRequested();
             cancellationToken.ThrowIfCancellationRequested();
             var resources = new ExecutionResourceView(parent.ResourceDomain, parent.HomeDirectory);
-            return await RunWithResourceViewAsync(userInput, configuration, resources, toolBindings, resourcePermissions,
+            var result = await RunWithResourceViewAsync(context => runner.RunInContextAsync(userInput, context),
+                configuration, resources, toolBindings, resourcePermissions,
                 parent.HomeDirectory, parent.ApprovalHandler, parent.UnscopedEventSink, cancellation.Token,
-                parentResourcePolicy, parent.ExecutionId)
+                parentResourcePolicy, parent.ExecutionId, finalResponse: static turn => turn.FinalResponse)
                 .ConfigureAwait(false);
+            return Unwrap(result);
         }
         catch (UnauthorizedAccessException exception) when (checkingPermissions)
         {
@@ -189,8 +227,8 @@ public sealed partial class AuximRuntimeService
     private static IReadOnlyList<VafsResourcePermission>? CaptureResourcePermissions(AuximRuntimeOptions? options) =>
         options?.ResourcePermissions is { } permissions ? Array.AsReadOnly(permissions.ToArray()) : null;
 
-    private async Task<AgentResult> RunWithResourceViewAsync(
-        string userInput,
+    private async Task<AuximExecutionResult<T>> RunWithResourceViewAsync<T>(
+        Func<AuximExecutionContext, Task<T>> operation,
         AuximConfig configuration,
         ExecutionResourceView resources,
         IEnumerable<(string Name, Func<VirtualAgentFileSystem, ToolDefinition> Bind, bool CanRebind)> toolBindings,
@@ -202,8 +240,8 @@ public sealed partial class AuximRuntimeService
         VafsResourcePermissionPolicy? parentResourcePolicy = null,
         AuximExecutionId? parentExecutionId = null,
         string sessionId = "",
-        IReadOnlyList<AgentMessage>? history = null,
-        Action<AuximExecutionContext, AgentResult>? commit = null)
+        Action<AuximExecutionContext, T>? commit = null,
+        Func<T, string>? finalResponse = null)
     {
         AuximExecutionContext context;
         try
@@ -218,11 +256,11 @@ public sealed partial class AuximRuntimeService
             throw;
         }
 
-        // SessionId is empty for this entry point. ExecutionId identifies the scope in all events.
         var startPublished = false;
+        T result;
+        string response;
         try
         {
-            AgentResult result;
             Exception? runFailure = null;
             int outstandingOperations;
             try
@@ -233,11 +271,9 @@ public sealed partial class AuximRuntimeService
                     context.CancellationToken);
                 startPublished = true;
                 context.CancellationToken.ThrowIfCancellationRequested();
-                var runnerTask = history is null
-                    ? _agentRunner.RunInContextAsync(userInput, context)
-                    : _agentRunner.RunInContextAsync(userInput, history, context);
-                context.TrackRunnerTask(runnerTask);
-                result = await runnerTask;
+                var task = operation(context);
+                context.TrackOperationTask(task);
+                result = await task;
             }
             catch (Exception exception)
             {
@@ -266,28 +302,50 @@ public sealed partial class AuximRuntimeService
             cancellationToken.ThrowIfCancellationRequested();
             if (outstandingOperations != 0)
             {
+                var subject = finalResponse is null ? "host operation" : "runner";
                 throw new InvalidOperationException(
-                    $"The runner returned with {outstandingOperations} outstanding context operation(s).");
+                    $"The {subject} returned with {outstandingOperations} outstanding context operation(s).");
             }
 
             commit?.Invoke(context, result);
-            await context.EventSink.PublishAsync(
-                new RuntimeRunCompletedEvent(
-                    RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, sessionId, result.FinalResponse),
-                CancellationToken.None);
-            return result;
+            response = finalResponse is null ? "" : finalResponse(result);
         }
-        catch (Exception exception) when (startPublished
-            || exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (Exception exception)
         {
-            await context.EventSink.PublishAsync(
-                new RuntimeRunFailedEvent(
-                    RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, sessionId, exception.Message)
-                {
-                    IsCanceled = exception is OperationCanceledException && cancellationToken.IsCancellationRequested,
-                },
-                CancellationToken.None);
-            throw;
+            var outcome = GetFailureOutcome(exception, cancellationToken);
+            if (startPublished || outcome != AuximExecutionOutcome.Canceled)
+            {
+                await context.EventSink.PublishAsync(
+                    new RuntimeRunFailedEvent(
+                        RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, sessionId, exception.Message)
+                    {
+                        IsCanceled = outcome == AuximExecutionOutcome.Canceled,
+                    },
+                    CancellationToken.None);
+            }
+
+            return new AuximExecutionResult<T>(context, outcome, default, exception);
         }
+
+        await context.EventSink.PublishAsync(
+            new RuntimeRunCompletedEvent(
+                RuntimeEventFactory.NewEventId(), RuntimeEventFactory.Now(), context.RunId, sessionId, response),
+            CancellationToken.None);
+        return new AuximExecutionResult<T>(context, AuximExecutionOutcome.Succeeded, result, null);
+    }
+
+    private static AuximExecutionOutcome GetFailureOutcome(Exception exception, CancellationToken cancellationToken) =>
+        exception is OperationCanceledException && cancellationToken.IsCancellationRequested
+            ? AuximExecutionOutcome.Canceled
+            : AuximExecutionOutcome.Failed;
+
+    private static T Unwrap<T>(AuximExecutionResult<T> result)
+    {
+        if (result.Error is { } error)
+        {
+            ExceptionDispatchInfo.Throw(error);
+        }
+
+        return result.Value!;
     }
 }

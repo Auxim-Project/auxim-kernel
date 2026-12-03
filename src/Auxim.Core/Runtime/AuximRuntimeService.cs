@@ -8,7 +8,7 @@ namespace Auxim.Core.Runtime;
 
 public sealed partial class AuximRuntimeService : IAuximRuntime
 {
-    private readonly IAgentRunner _agentRunner;
+    private readonly IAgentRunner? _agentRunner;
     private readonly IRuntimeToolService _tools;
     private readonly Func<SessionStore> _sessionStoreFactory;
     private readonly Func<AuximConfig> _configLoader;
@@ -17,7 +17,7 @@ public sealed partial class AuximRuntimeService : IAuximRuntime
     private readonly object _externalConversationGate = new();
 
     public AuximRuntimeService(
-        IAgentRunner agentRunner,
+        IAgentRunner? agentRunner = null,
         IRuntimeToolService? tools = null,
         Func<SessionStore>? sessionStoreFactory = null,
         Func<AuximConfig>? configLoader = null,
@@ -32,6 +32,9 @@ public sealed partial class AuximRuntimeService : IAuximRuntime
         _environmentDescription = environmentDescription
             ?? (() => VirtualAgentFileSystem.FromEnvironment().DescribeForAgent());
     }
+
+    private IAgentRunner RequireAgentRunner() => _agentRunner
+        ?? throw new NotSupportedException("This runtime was created without an agent runner.");
 
     public AuximRuntimeStatus GetStatus()
     {
@@ -166,6 +169,7 @@ public sealed partial class AuximRuntimeService : IAuximRuntime
             throw new ArgumentException("Prompt is required.", nameof(request));
         }
 
+        var runner = RequireAgentRunner();
         var config = _configLoader();
         var runId = AuximRunId.New();
         var eventSink = CreateEventSink(options?.EventSink);
@@ -191,7 +195,7 @@ public sealed partial class AuximRuntimeService : IAuximRuntime
             cancellationToken);
         try
         {
-            var result = await _agentRunner.RunAsync(runRequest, cancellationToken);
+            var result = await runner.RunAsync(runRequest, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (request.AppendToSession)
             {

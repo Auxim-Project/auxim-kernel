@@ -17,7 +17,7 @@ public readonly record struct AuximExecutionId(Guid Value)
 }
 
 /// <summary>
-/// Provides context-bound tools and output to a trusted in-process runner.
+/// Provides context-bound tools and output to trusted in-process code.
 /// The Kernel owns its lifetime. Resource isolation requires a separate enforcement boundary.
 /// </summary>
 public sealed class AuximExecutionContext
@@ -30,7 +30,7 @@ public sealed class AuximExecutionContext
     private readonly CancellationTokenSource _lifetime;
     private readonly CancellationTokenRegistration _callerCancellation;
     private readonly object _gate = new();
-    private Task? _runnerTask;
+    private Task? _operationTask;
     private bool _closed;
     private int _activeOperations;
     private int _outstandingAtClose;
@@ -218,12 +218,12 @@ public sealed class AuximExecutionContext
         }
     }
 
-    internal void TrackRunnerTask(Task runnerTask)
+    internal void TrackOperationTask(Task operationTask)
     {
         lock (_gate)
         {
-            _runnerTask = runnerTask;
-            ObserveRunnerCompletion();
+            _operationTask = operationTask;
+            ObserveOperationCompletion();
         }
     }
 
@@ -284,7 +284,7 @@ public sealed class AuximExecutionContext
     {
         lock (_gate)
         {
-            ObserveRunnerCompletion();
+            ObserveOperationCompletion();
             if (--_activeOperations == 0)
             {
                 _drained?.SetResult();
@@ -294,14 +294,14 @@ public sealed class AuximExecutionContext
 
     private void EnsureActive()
     {
-        ObserveRunnerCompletion();
+        ObserveOperationCompletion();
         ObjectDisposedException.ThrowIf(_closed, this);
         CancellationToken.ThrowIfCancellationRequested();
     }
 
-    private void ObserveRunnerCompletion()
+    private void ObserveOperationCompletion()
     {
-        if (_runnerTask is { IsCompleted: true })
+        if (_operationTask is { IsCompleted: true })
         {
             StopAcceptingOperations();
         }
