@@ -37,6 +37,28 @@ controls, not operating-system process isolation.
 
 ### Context-bound execution
 
+`AuximRuntimeService.ExecuteInContextAsync<T>` runs a trusted in-process host
+delegate in a fresh sessionless context. The runtime can be constructed without
+an agent runner when only host operations are needed. The delegate receives the
+same bound capabilities as a context runner and must finish its admitted
+operations before returning. In-process host code retains its process privileges.
+
+`AuximExecutionResult<T>` reports the Kernel's execution and run IDs, outcome,
+and either the typed host value or the primary exception. Both IDs are absent
+if setup ends before context creation finishes. Success can carry a default or
+null value. Host values are returned directly. They are never serialized as
+tool output or included in runtime events, and the completion event has an empty
+`FinalResponse`.
+
+The runtime closes admission, signals cancellation, drains admitted work, and
+cleans up before reporting the outcome. A thrown operation error takes
+precedence over cleanup and caller cancellation. An
+`OperationCanceledException` is classified as canceled when caller cancellation
+has been requested. After a normal return, caller cancellation takes precedence
+over outstanding work, which takes precedence over cleanup errors. A cleanup
+error otherwise fails the operation. Terminal delivery is best effort and
+does not change the outcome after it has been determined.
+
 `IAuximRuntime.ChatInContextAsync` resolves explicit, current, or new sessions
 using the same rules as `ChatAsync`. Each turn creates a fresh execution
 context. Runners implement the history-aware
